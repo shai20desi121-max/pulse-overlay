@@ -15,7 +15,7 @@ jobs:
           if [ -f pulse-overlay.zip ]; then
             unzip -o pulse-overlay.zip -d extracted_project
           fi
-      - name: Prepare missing keystore and optional google-services.json
+      - name: Prepare missing keystore and google-services.json
         run: |
           PROJ_DIR="."
           if [ -d "extracted_project/app" ]; then
@@ -36,19 +36,37 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          if [ ! -f "$PROJ_DIR/app/google-services.json" ]; then
-            cat << 'EOF' > "$PROJ_DIR/app/google-services.json"
+          cat << 'EOF' > "$PROJ_DIR/app/google-services.json"
           {
             "project_info": {
               "project_number": "000000000000",
               "project_id": "pulse-overlay-local",
               "storage_bucket": "pulse-overlay-local.appspot.com"
             },
-            "client": [],
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": {
+                    "package_name": "com.aistudio.pulseoverlay.xkqrmz"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyDummyKeyForLocalBuildOnly00000000"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
             "configuration_version": "1"
           }
           EOF
-          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
