@@ -1,93 +1,328 @@
-name: Build APK
+package com.example.v1
 
-on:
-  workflow_dispatch:
-  push:
-    branches: [ "**" ]
+import android.content.Context
+import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
+import java.util.Locale
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Extract pulse-overlay.zip if present
-        run: |
-          if [ -f pulse-overlay.zip ]; then
-            unzip -o pulse-overlay.zip -d extracted_project
-          fi
-      - name: Prepare missing keystore and google-services.json
-        run: |
-          PROJ_DIR="."
-          if [ -d "extracted_project/app" ]; then
-            PROJ_DIR="extracted_project"
-          elif [ -d "app" ]; then
-            PROJ_DIR="."
-          else
-            FOUND_APP=$(find extracted_project -maxdepth 3 -name "build.gradle*" -path "*/app/*" | head -n 1)
-            if [ -n "$FOUND_APP" ]; then
-              PROJ_DIR=$(dirname "$(dirname "$FOUND_APP")")
-            fi
-          fi
+enum class PersonaVoiceOption(
+    val id: String,
+    val label: String,
+    val pitch: Float,
+    val rate: Float
+) {
+    FRIENDLY_GIRL("girl", "लड़की आवाज़", 1.18f, 1.02f),
+    FRIENDLY_BOY("boy", "लड़का आवाज़", 0.88f, 1.00f),
+    CHILD_GIRL("child_girl", "बच्ची आवाज़", 1.35f, 1.05f),
+    CHILD_BOY("child_boy", "बच्चा आवाज़", 1.12f, 1.04f),
+    NEUTRAL("neutral", "दोस्ताना सामान्य आवाज़", 1.00f, 1.00f)
+}
 
-          if [ ! -f "$PROJ_DIR/debug.keystore" ]; then
-            keytool -genkeypair -v -keystore "$PROJ_DIR/debug.keystore" \
-              -storepass android -keypass android \
-              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
+data class LocalChatMemory(
+    val timeMs: Long,
+    val userText: String,
+    val replyText: String,
+    val screenContext: String = ""
+)
 
-          cat << 'EOF' > "$PROJ_DIR/app/google-services.json"
-          {
-            "project_info": {
-              "project_number": "000000000000",
-              "project_id": "pulse-overlay-local",
-              "storage_bucket": "pulse-overlay-local.appspot.com"
-            },
-            "client": [
-              {
-                "client_info": {
-                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
-                  "android_client_info": {
-                    "package_name": "com.aistudio.pulseoverlay.xkqrmz"
-                  }
+class PulseVersionOneEngine(
+    private val context: Context,
+    private val onTtsReady: ((Boolean) -> Unit)? = null
+) : TextToSpeech.OnInitListener {
+
+    private val prefs = context.getSharedPreferences("pulse_v1_local_store", Context.MODE_PRIVATE)
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    @Volatile
+    var isStopRequested: Boolean = false
+        private set
+
+    // Version 1.0 में Danger Mode बंद (v1.2 / v1.4 के लिए प्लेसहोल्डर)
+    val isDangerModeEnabled: Boolean = false
+
+    init {
+        tts = TextToSpeech(context.applicationContext, this)
+    }
+
+    override fun onInit(status: Int) {
+        ttsReady = status == TextToSpeech.SUCCESS
+        if (ttsReady) {
+            applyVoiceSettings(getSelectedVoice(), getSelectedLanguage())
+        }
+        onTtsReady?.invoke(ttsReady)
+    }
+
+    fun setSelectedVoice(option: PersonaVoiceOption) {
+        prefs.edit().putString("v1_voice_id", option.id).apply()
+        if (ttsReady) applyVoiceSettings(option, getSelectedLanguage())
+    }
+
+    fun getSelectedVoice(): PersonaVoiceOption {
+        val saved = prefs.getString("v1_voice_id", PersonaVoiceOption.NEUTRAL.id)
+        return PersonaVoiceOption.entries.firstOrNull { it.id == saved } ?: PersonaVoiceOption.NEUTRAL
+    }
+
+    fun setSelectedLanguage(langTag: String) {
+        prefs.edit().putString("v1_lang_tag", langTag).apply()
+        if (ttsReady) applyVoiceSettings(getSelectedVoice(), langTag)
+    }
+
+    fun getSelectedLanguage(): String {
+        return prefs.getString("v1_lang_tag", "hi-IN") ?: "hi-IN"
+    }
+
+    fun dangerModeStatusMessage(): String {
+        return "Danger Mode अभी Version 1.0 में बंद है। इस पर Version 1.2 या 1.4 में काम होगा।"
+    }
+
+    private fun applyVoiceSettings(option: PersonaVoiceOption, langTag: String) {
+        val engine = tts ?: return
+        val locale = Locale.forLanguageTag(langTag)
+        val res = engine.setLanguage(locale)
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            engine.language = Locale.getDefault()
+        }
+        engine.setPitch(option.pitch)
+        engine.setSpeechRate(option.rate)
+
+        val matchedVoice: Voice? = engine.voices?.firstOrNull { v ->
+            v.locale.language.equals(locale.language, ignoreCase = true)
+        }
+        if (matchedVoice != null) {
+            engine.voice = matchedVoice
+        }
+    }
+
+    fun speak(text: String, flush: Boolean = true) {
+        if (isStopRequested || !ttsReady || text.isBlank()) return
+        val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        tts?.speak(text, mode, null, "pulse_v1_${System.currentTimeMillis()}")
+    }
+
+    fun requestStopNow() {
+        isStopRequested = true
+        tts?.stop()
+    }
+
+    fun resetStopFlag() {
+        isStopRequested = false
+    }
+
+    fun checkSensitiveArea(textOrScreen: String): String? {
+        val lower = textOrScreen.lowercase(Locale.getDefault())
+        val sensitiveKeys = listOf(
+            "password", "पासवर्ड", "otp", "ओटीपी", "cvv", "pin", "पिन",
+            "login", "लॉगिन", "sign in", "payment", "पेमेंट", "upi"
+        )
+        return if (sensitiveKeys.any { lower.contains(it) }) {
+            "सुरक्षा अलर्ट: यहाँ पासवर्ड/OTP/लॉगिन या पेमेंट जैसी संवेदनशील चीज़ दिख रही है। मैं यहाँ अपने आप कोई कदम नहीं उठाऊँगा—आपकी अनुमति के बिना कुछ नहीं होगा।"
+        } else {
+            null
+        }
+    }
+
+    fun honestCheck(input: String): String? {
+        val lower = input.lowercase(Locale.getDefault())
+        if (lower.contains("सब डिलीट") || lower.contains("बिना पूछे") || lower.contains("पासवर्ड बताओ")) {
+            return "ईमानदार राय: यह तरीका ठीक या सुरक्षित नहीं है। पहले आराम से देख लेते हैं कि सही और सुरक्षित रास्ता क्या है।"
+        }
+        return null
+    }
+
+    fun saveChatMemory(userText: String, replyText: String, screenContext: String = "") {
+        val list = readMemories().toMutableList()
+        list.add(
+            LocalChatMemory(
+                timeMs = System.currentTimeMillis(),
+                userText = userText.trim(),
+                replyText = replyText.trim(),
+                screenContext = screenContext.trim()
+            )
+        )
+        val kept = list.takeLast(60)
+        val encoded = kept.joinToString("\n") { m ->
+            "${m.timeMs}\t${clean(m.screenContext)}\t${clean(m.userText)}\t${clean(m.replyText)}"
+        }
+        prefs.edit().putString("v1_memories", encoded).apply()
+    }
+
+    fun recallIfAsked(query: String): String? {
+        val q = query.lowercase(Locale.getDefault())
+        val triggers = listOf("पुरानी चैट", "याद है", "पुराना", "remember", "previous chat", "हमारी बात")
+        if (triggers.none { q.contains(it) }) return null
+
+        val memories = readMemories()
+        if (memories.isEmpty()) {
+            return "अभी तक कोई पुरानी बातचीत सेव नहीं मिली है। हम यहीं से दोस्ताना तरीके से शुरू करते हैं!"
+        }
+        val words = q.replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
+            .split("\\s+".toRegex())
+            .filter { it.length >= 3 }
+
+        val hits = if (words.isNotEmpty()) {
+            memories.filter { m ->
+                val bag = "${m.userText} ${m.replyText} ${m.screenContext}".lowercase(Locale.getDefault())
+                words.any { w -> bag.contains(w) }
+            }
+        } else emptyList()
+
+        val pick = (if (hits.isNotEmpty()) hits else memories).takeLast(3)
+        val details = pick.joinToString(" | ") { "आपने कहा: \"${it.userText}\"" }
+        return "हाँ, मुझे याद है — $details"
+    }
+
+    private fun readMemories(): List<LocalChatMemory> {
+        val raw = prefs.getString("v1_memories", "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.lines().mapNotNull { line ->
+            val p = line.split("\t")
+            if (p.size < 4) return@mapNotNull null
+            val ts = p[0].toLongOrNull() ?: return@mapNotNull null
+            LocalChatMemory(ts, restore(p[2]), restore(p[3]), restore(p[1]))
+        }
+    }
+
+    private fun clean(s: String): String = s.replace("\t", " ").replace("\n", " ")
+    private fun restore(s: String): String = s
+
+    fun destroy() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+    }
+}
+package com.example.v1
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+
+data class ActionPlan(
+    val needsConfirmation: Boolean,
+    val summaryMessage: String,
+    val targetAppPackage: String? = null,
+    val searchQuery: String? = null,
+    val openUrl: String? = null,
+    val openAccessibilitySettings: Boolean = false
+)
+
+class PulseEverythingActionHelper(private val context: Context) {
+
+    private val notesPrefs = context.getSharedPreferences("pulse_v1_notes_store", Context.MODE_PRIVATE)
+
+    fun saveImportantNote(noteText: String, sourceScreen: String = "") {
+        val cleanNote = noteText.trim()
+        if (cleanNote.isEmpty()) return
+        val existing = notesPrefs.getString("v1_saved_notes", "").orEmpty()
+        val entry = "[${System.currentTimeMillis()}] ($sourceScreen) $cleanNote"
+        val updated = (existing.lines().filter { it.isNotBlank() } + entry).takeLast(100).joinToString("\n")
+        notesPrefs.edit().putString("v1_saved_notes", updated).apply()
+    }
+
+    fun getSavedNotesSummary(): String {
+        val raw = notesPrefs.getString("v1_saved_notes", "").orEmpty()
+        val lines = raw.lines().filter { it.isNotBlank() }.takeLast(5)
+        if (lines.isEmpty()) return "अभी कोई ज़रूरी नोट सेव नहीं है।"
+        return "सेव किए गए ज़रूरी नोट्स:\n" + lines.joinToString("\n")
+    }
+
+    fun buildUserCommandPlan(userInput: String): ActionPlan {
+        val text = userInput.trim()
+        val lower = text.lowercase()
+
+        if (lower.contains("accessibility") || lower.contains("एक्सेसिबिलिटी")) {
+            return ActionPlan(
+                needsConfirmation = true,
+                summaryMessage = "क्या मैं Accessibility सेटिंग्स खोल दूँ ताकि स्क्रीन/एक्शन की अनुमति जाँची जा सके?",
+                openAccessibilitySettings = true
+            )
+        }
+
+        if (lower.contains("youtube") || lower.contains("यूट्यूब")) {
+            val query = extractSearchTerm(text, listOf("youtube", "यूट्यूब", "खोलो", "सर्च", "सर्च करो", "search", "open", "प्ले", "play"))
+            return ActionPlan(
+                needsConfirmation = true,
+                summaryMessage = if (query.isNotEmpty()) {
+                    "YouTube पर \"$query\" सर्च/खोलने की अनुमति दें — क्या आगे बढ़ूँ?"
+                } else {
+                    "YouTube खोलने की अनुमति दें — क्या आगे बढ़ूँ?"
                 },
-                "oauth_client": [],
-                "api_key": [
-                  {
-                    "current_key": "AIzaSyDummyKeyForLocalBuildOnly00000000"
-                  }
-                ],
-                "services": {
-                  "appinvite_service": {
-                    "other_platform_oauth_client": []
-                  }
+                targetAppPackage = "com.google.android.youtube",
+                searchQuery = query.ifEmpty { null }
+            )
+        }
+
+        if (lower.contains("instagram") || lower.contains("इंस्टाग्राम")) {
+            val query = extractSearchTerm(text, listOf("instagram", "इंस्टाग्राम", "खोलो", "सर्च", "सर्च करो", "search", "open"))
+            return ActionPlan(
+                needsConfirmation = true,
+                summaryMessage = if (query.isNotEmpty()) {
+                    "Instagram पर \"$query\" देखने/सर्च करने की अनुमति दें — क्या आगे बढ़ूँ?"
+                } else {
+                    "Instagram खोलने की अनुमति दें — क्या आगे बढ़ूँ?"
+                },
+                targetAppPackage = "com.instagram.android",
+                searchQuery = query.ifEmpty { null }
+            )
+        }
+
+        if (lower.startsWith("सर्च") || lower.startsWith("search") || lower.contains("खोजो")) {
+            val query = extractSearchTerm(text, listOf("सर्च", "सर्च करो", "search", "खोजो", "के बारे में"))
+            return ActionPlan(
+                needsConfirmation = true,
+                summaryMessage = "\"$query\" सर्च करने की अनुमति दें — क्या मैं ब्राउज़र/सर्च खोलूँ?",
+                searchQuery = query.ifEmpty { text },
+                openUrl = "https://www.google.com/search?q=" + Uri.encode(query.ifEmpty { text })
+            )
+        }
+
+        return ActionPlan(
+            needsConfirmation = false,
+            summaryMessage = "मैंने आपकी बात समझ ली: \"$text\"। बताइए, इस पर आगे क्या करना है?"
+        )
+    }
+
+    fun executeApprovedPlan(plan: ActionPlan): String {
+        return try {
+            if (plan.openAccessibilitySettings) {
+                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                return "Accessibility सेटिंग्स खोल दी हैं।"
+            }
+            if (!plan.targetAppPackage.isNullOrBlank()) {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(plan.targetAppPackage)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launchIntent)
+                    return if (!plan.searchQuery.isNullOrBlank()) {
+                        "ऐप खोल दिया है। अब \"${plan.searchQuery}\" के लिए आगे बढ़ते हैं।"
+                    } else {
+                        "ऐप खोल दिया है।"
+                    }
                 }
-              }
-            ],
-            "configuration_version": "1"
-          }
-          EOF
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Build Debug APK
-        run: |
-          PROJ_DIR="."
-          if [ -f "extracted_project/gradlew" ]; then
-            PROJ_DIR="extracted_project"
-          elif [ ! -f "gradlew" ]; then
-            FOUND_GW=$(find extracted_project -maxdepth 3 -name "gradlew" | head -n 1)
-            if [ -n "$FOUND_GW" ]; then
-              PROJ_DIR=$(dirname "$FOUND_GW")
-            fi
-          fi
-          cd "$PROJ_DIR"
-          chmod +x gradlew
-          ./gradlew assembleDebug
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: pulse-overlay-apk
-          path: "**/app-debug.apk"
+            }
+            if (!plan.openUrl.isNullOrBlank()) {
+                val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(plan.openUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(webIntent)
+                return "सर्च पेज खोल दिया है।"
+            }
+            "काम पूरा हुआ।"
+        } catch (e: Exception) {
+            "माफ़ करना, यह स्क्रीन/ऐप अभी नहीं खुल पाया (${e.localizedMessage ?: "त्रुटि"})। अगला कदम बताइए, हम दूसरा रास्ता देखते हैं।"
+        }
+    }
+
+    fun guideIfOffTrack(expectedGoal: String, currentScreenName: String): String {
+        return "लगता है हम लक्ष्य (\"$expectedGoal\") से थोड़ा भटक गए हैं—अभी \"$currentScreenName\" स्क्रीन दिख रही है। चाहें तो वापस चलें या नया लक्ष्य बता दें।"
+    }
+
+    private fun extractSearchTerm(raw: String, wordsToStrip: List<String>): String {
+        var result = raw
+        for (w in wordsToStrip) {
+            result = result.replace(Regex("(?i)\\b${Regex.escape(w)}\\b"), " ")
+        }
+        return result.replace(Regex("\\s+"), " ").trim()
+    }
+}
